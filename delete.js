@@ -5,130 +5,13 @@ import settings from 'ep_etherpad-lite/node/utils/Settings';
 import async from 'ep_etherpad-lite/node_modules/async';
 import log4js from 'ep_etherpad-lite/node_modules/log4js';
 import fs from 'fs';
-import path from path;
+import { notify } from './notify';
 
 const logger = log4js.getLogger('ep_delete_after_delay');
-
-function loadEnv() {
-    const envPath = path.resolve(__dirname, '../../.env');
-    
-    if (!fs.existsSync(envPath)) {
-        logger.warn('Fichier .env introuvable à la racine : %s', envPath);
-        return;
-    }
-
-    try {
-        const content = fs.readFileSync(envPath, 'utf8');
-        content.split('\n').forEach(function(line) {
-            const trimmed = line.trim();
-            if (!trimmed || trimmed.startsWith('#')) return;
-
-            const equalIndex = trimmed.indexOf('=');
-            if (equalIndex !== -1) {
-                const key = trimmed.substring(0, equalIndex).trim();
-                let value = trimmed.substring(equalIndex + 1).trim();
-                value = value.replace(/^['"](.*)['"]$/, '$1');
-
-                if (!process.env[key]) {
-                    process.env[key] = value;
-                }
-            }
-        });
-        logger.info('.env chargé avec succès depuis la racine');
-    } catch (err) {
-        logger.error('Erreur lors de la lecture du .env : %s', err.message);
-    }
-}
-
-loadEnv();
-
-const NOTIF_ENDPOINT = process.env.API_NOTIFICATION_URL || '';
-const NOTIF_API_KEY  = process.env.API_KEY_NOTIFICATION || '';
 
 var epVersion = parseFloat(require('ep_etherpad-lite/package.json').version);
 var usePromises = epVersion >= 1.8
 var getHTML, getPad, listAllPads, doesPadExist;
-
-// Helper: récupère les emails des admins d'un pad (pad -> group -> group.admins -> users)
-function getAdminsEmailsForPad(padId, cb) {
-    var storage = require('ep_mypads/storage.js');
-    var PPREFIX = storage.DBPREFIX.PAD;
-    var GPREFIX = storage.DBPREFIX.GROUP;
-    var UPREFIX = storage.DBPREFIX.USER;
-
-    storage.db.get(PPREFIX + padId, function(err, pad) {
-        if (err || !pad) return cb(err || null, []);
-        if (!pad.group) return cb(null, []);
-
-        storage.db.get(GPREFIX + pad.group, function(err, group) {
-            if (err || !group) return cb(err || null, []);
-            var adminUids = group.admins || [];
-            if (adminUids.length === 0) return cb(null, []);
-
-            // Récupération séquentielle des utilisateurs
-            var emails = [];
-            var pending = adminUids.length;
-
-            adminUids.forEach(function(uid) {
-                storage.db.get(UPREFIX + uid, function(err, user) {
-                    if (!err && user && user.email) {
-                        emails.push(user.email);
-                    }
-                    pending--;
-                    if (pending === 0) {
-                        return cb(null, emails, pad.group);
-                    }
-                });
-            });
-        });
-    });
-}
-
-// Notification HTTP -> build JSON puis POST vers l'event-emitter
-const notifBuilder = require('../../src/bin/plugins/lib/notificationBuilder.js'); // path depuis node_modules/ep_delete_after_delay
-
-function sendServiceEventToEndpoint(targetEmail, padId, padGroup, cb) {
-  try {
-    const event = notifBuilder.buildServiceEvent(
-      'MyPads',
-      ['WEB', 'MAIL', 'PUSH'],
-      'Expiration imminente',
-      'Votre pad va expirer dans moins de 10 jours. Pour le garder, accédez-y et modifiez-le',
-      'mypads/?/mypads/group/' + padGroup + '/pad/view/' + padId,
-      targetEmail,
-    );
-
-    const body = JSON.stringify(event);
-    const url = require('url').parse(NOTIF_ENDPOINT);
-    const http = url.protocol === 'https:' ? require('https') : require('http');
-
-    const opts = {
-      hostname: url.hostname,
-      port: url.port || (url.protocol === 'https:' ? 443 : 80),
-      path: url.path,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(body),
-        'x-api-key': NOTIF_API_KEY
-      },
-      timeout: 10000
-    };
-
-    const req = http.request(opts, function(res) {
-      var resp = '';
-      res.setEncoding('utf8');
-      res.on('data', function(chunk){ resp += chunk; });
-      res.on('end', function(){ cb(null, { statusCode: res.statusCode, body: resp }); });
-    });
-
-    req.on('error', function(err){ cb(err); });
-    req.on('timeout', function(){ req.destroy(new Error('timeout')); });
-
-    req.write(body);
-    req.end();
-  } catch (e) { cb(e); }
-}
 
 var removePad = padManager.removePad
 
@@ -145,7 +28,6 @@ if (usePromises) {
   listAllPads = padManager.listAllPads
   doesPadExist = padManager.doesPadExist;
 }
-
 
 if (!fs.existsSync('deleted_pads')) {
     fs.mkdirSync('deleted_pads');
@@ -250,36 +132,9 @@ function delete_old_pads() {
                             });
                         } else {
                             logger.debug(`Nothing to do with ${padId} (not expired)`);
-                            if (currentTime - timestamp > (delay - 864000) * 1000 && currentTime - timestamp <= (delay - 860400) * 1000) {
-                            // if qui permet de tester en élargissant la fenêtre de notification à 5 jours au lieu d'une heure.
-                            //if (currentTime - timestamp > 50 * 86400 * 1000 && currentTime - timestamp <= 55 * 86400 * 1000) {
-                            logger.info('Envoie de notification pour le pad %s, il expire dans moins de 10 jours', pad.id);
-
-                            getAdminsEmailsForPad(pad.id, function(err, emails, padGroup) {
-                                if (err) {
-                                    logger.error('Error while fetching admins emails for pad %s: %s', pad.id, err);
-                                    return;
-                                }
-                                if (!emails || emails.length === 0) {
-                                    logger.info('No admin email found for pad %s, skipping notification', pad.id);
-                                    return;
-                                }
-
-                                logger.info('Sending notification to %s for pad %s', emails.join(', '), pad.id);
-
-                                emails.forEach(function(email) {
-                                    sendServiceEventToEndpoint(email, pad.id, padGroup, function(err, response) {
-                                        if (err) {
-                                            logger.error('Error while sending notification for pad %s to email %s: %j', pad.id, email, err.message || err);
-                                        } else {
-                                            logger.info('Notification sent for pad %s to email %s: %s', pad.id, email, response.statusCode);
-                                        }
-                                    });
-                                });
-                            });
+                            notify(pad, currentTime, timestamp, delay);
                         }
                     }
-                }
             });
             } else {
                 logger.debug(`New or empty pad ${padId}`);
