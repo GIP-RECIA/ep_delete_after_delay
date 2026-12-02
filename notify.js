@@ -56,8 +56,9 @@ async function notify(
   timestamp,
   delay
 ) {
-  let { expire, message } = settings.ep_delete_after_delay.alert
+  let { expire, title, message, link } = settings.ep_delete_after_delay.alert
   expire = expire ?? 864_000
+  title = title ?? 'Expiration imminente'
   message = message ?? 'Votre pad va expirer dans moins de 10 jours. Pour le garder, accédez-y et modifiez-le'
   const padDate = currentTime - timestamp
   const alertDate = (delay - expire) * 1_000
@@ -83,15 +84,17 @@ async function notify(
     logger.info(`pad ${pad.id} will expire in less than ${expire / (26 * 60 * 60)} days`)
 
     const { group } = await getPad(pad.id)
+    link = link ?? `mypads/?/mypads/group/${group}/pad/view/${pad.id}`
     const { admins } = await getGroup(group)
     admins.forEach(async (user) => {
       const { email } = await getUser(user)
 
       if (email) {
         sendServiceEvent(buildServiceEvent(
-          'Expiration imminente',
+          title,
           message,
-          `mypads/?/mypads/group/${group}/pad/view/${pad.id}`,
+          link,
+          link,
           email,
         ))
       }
